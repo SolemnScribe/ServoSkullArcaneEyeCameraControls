@@ -298,6 +298,7 @@ namespace ServoSkullCameraControls
         static int _directControlCountdown;   // frames until the gamepad on-load direct-control flip is attempted
         static int _directControlRetries;     // remaining per-frame retries if the input layer isn't up yet at the flip tick
         static int _postDialogReapply;
+        static int _postDialogFocalCheck; // frames left until the post-dialogue focal-drift check
         static bool _recenterActive;
         static float _recenterElapsed, _recenterSettled;
         static bool _viewAssertActive;    // on-load: holding View 1's pitch/zoom until it sticks or you take control
@@ -308,6 +309,9 @@ namespace ServoSkullCameraControls
             _loadPending = true;
             CameraRig_UpdateInternal_Patch.ClearFollower();
             CutsceneCameraGate.Reset();
+            CameraRig_UpdateInternal_Patch.ResetDialogFovState();
+            _postDialogReapply = 0;
+            _postDialogFocalCheck = 0;
             // Clear per-session statics that otherwise survive a return-to-main-menu, so a load after being in
             // game starts as clean as a first load: the stale mouselook seat (it would drive a wrong pitch until
             // the on-load re-assert lands) and the vanilla capture (re-grab this session's stock camera on the
@@ -563,8 +567,11 @@ namespace ServoSkullCameraControls
             // Hand the camera back once the conversation that owned a scripted shot has ended. If a scripted shot
             // did own it, arm a short delayed re-stamp of the active view: the conversation's exit blend restores
             // the game's own camera, so (as with the on-load apply below) we wait a few frames for it to settle.
-            if (CutsceneCameraGate.ReleaseAndCheckReapply(CameraRig_UpdateInternal_Patch.InDialogMode()) && _activeView != 0)
-                _postDialogReapply = PostDialogReapplyFrames;
+            if (CutsceneCameraGate.ReleaseAndCheckReapply(CameraRig_UpdateInternal_Patch.InDialogMode()))
+            {
+                if (_activeView != 0) _postDialogReapply = PostDialogReapplyFrames;
+                _postDialogFocalCheck = PostDialogReapplyFrames;   // check for a conversation-left focal even with no active view
+            }
 
             // View-1-on-load: armed by a save load and delayed a few frames past the area load so the game's
             // own camera restore settles first; then apply View 1 once. (Area transitions never arm this.)
@@ -632,7 +639,8 @@ namespace ServoSkullCameraControls
                     && !CameraRig_UpdateInternal_Patch.InDialogMode()
                     && !CameraRig_UpdateInternal_Patch.InCutscene())
                 {
-                    ApplyView(ActiveViewObj());
+                    ApplyView(ActiveViewObj(), preserveZoom: true);   // keep the player's FOV (see RestorePostDialogZoom)
+                    CameraRig_UpdateInternal_Patch.RestorePostDialogZoom();
                     Log?.Log("Re-applied active view after dialogue.");
                 }
             }
@@ -642,8 +650,24 @@ namespace ServoSkullCameraControls
             // mid-conversation, without waiting for the whole dialogue to end.
             if (CutsceneCameraGate.TickAnswerReclaim(Time.unscaledDeltaTime) && _activeView != 0)
             {
-                ApplyView(ActiveViewObj());
+                ApplyView(ActiveViewObj(), preserveZoom: true);
                 Log?.Log("Re-stamped active view after dialogue advance.");
+            }
+
+            // Post-dialogue focal check: a conversation whose first speaker isn't the protagonist leaves the focal on
+            // the speaker; if the game's follower didn't pick the player's unit back up (it can be detached), the
+            // camera stays away from the protagonist. Put the focal back and re-attach the follower.
+            if (_postDialogFocalCheck > 0)
+            {
+                _postDialogFocalCheck--;
+                if (_postDialogFocalCheck == 0
+                    && !CameraRig_UpdateInternal_Patch.InDialogMode()
+                    && !CameraRig_UpdateInternal_Patch.InCutscene()
+                    && !CameraRig_UpdateInternal_Patch.InMapMode()
+                    && !CameraRig_UpdateInternal_Patch.InMenuMode())
+                {
+                    CameraRig_UpdateInternal_Patch.RecoverFocalAfterDialog(out _);
+                }
             }
 
             // Recenter window: on a save load the camera sits on the area's establishing shot and the follow only
@@ -1013,7 +1037,7 @@ namespace ServoSkullCameraControls
             catch (Exception e) { Log?.Error("Saving view failed: " + e); }
         }
 
-        static void ApplyView(CameraView v)
+        static void ApplyView(CameraView v, bool preserveZoom = false)
         {
             if (CurrentRig == null || v == null || !v.IsSet) return;
             if (!_vanillaCaptured) CaptureVanillaState(CurrentRig);   // grab the stock camera before the first view overwrites it
@@ -1031,9 +1055,10 @@ namespace ServoSkullCameraControls
                 var comp = CurrentRig as Component;
                 if (comp != null) comp.transform.rotation = Quaternion.Euler(tr);
 
-                // Zoom: write the scroll position (and the smooth value so it snaps).
+                // Zoom: write the scroll position (and the smooth value so it snaps). A re-stamp after a conversation
+                // preserves the live FOV instead (the player's scroll must not be overwritten by the view preset).
                 var zoom = t.Property("CameraZoom").GetValue<object>();
-                if (zoom != null)
+                if (!preserveZoom && zoom != null)
                 {
                     var tz = Traverse.Create(zoom);
                     SetFloat(tz, "m_PlayerScrollPosition", v.Zoom);
@@ -2579,7 +2604,11 @@ namespace ServoSkullCameraControls
         {
             _follower = null; _followerEntityField = null;
             _entityTypeCached = null; _entityViewTfProp = null;
+            _followerFollowMethod = null; _followerFollowOwner = null;
         }
+
+        static System.Reflection.MethodInfo _followerFollowMethod;   // CameraUnitFollower.Follow() (follow selected/main unit)
+        static System.Type _followerFollowOwner;                    // type the method was resolved against
 
         // True once the camera follower is live and pointed at a real unit - i.e. the player has taken control and
         // the follower now drives the focal. Used to know when to stop the on-load recenter and hand off.
@@ -2681,6 +2710,146 @@ namespace ServoSkullCameraControls
                 return true;
             }
             catch (Exception e) { Main.Log?.Error("Recenter focal failed: " + e); return false; }
+        }
+
+        // Post-dialogue focal recovery: a conversation focused on a speaker leaves the focal there; the game's rest
+        // camera follower normally scrolls back to the player's unit, but when it is detached (e.g. a save load before
+        // the first move, or after a manual camera scroll) nothing takes the camera back and it stays away from the
+        // protagonist. If the focal is far from the subject, put it back and re-attach the follower so it stays there.
+        internal static bool RecoverFocalAfterDialog(out string info)
+        {
+            info = null;
+            try
+            {
+                if (Main.CurrentRig == null) return false;
+                var t = Traverse.Create(Main.CurrentRig);
+                bool hardBind = ReadHardBind(t);
+                Vector3 focal = t.Field("m_TargetPosition").GetValue<Vector3>();
+                if (!TryGetSubjectPos(out Vector3 subject)) return false;
+                float dFocal = Vector3.Distance(focal, subject);
+                Component comp = Main.CurrentRig as Component;
+                Camera prCam = null;
+                try { prCam = t.Property("Camera").GetValue<Camera>(); } catch { }
+                float dRig = comp != null ? Vector3.Distance(comp.transform.position, subject) : dFocal;
+                float dCam = prCam != null ? Vector3.Distance(prCam.transform.position, subject) : dFocal;
+                bool followerAttached = _follower != null && _followerEntityField != null
+                    && _followerEntityField.GetValue(_follower) != null;
+
+                if (hardBind)
+                {
+                    if (dFocal >= 3f)
+                    {
+                        info = string.Format("focal was {0:0.0}u from the subject but the camera is hard-bound (rig {1:0.0}u, camera {2:0.0}u, follower {3}); left alone",
+                            dFocal, dRig, dCam, followerAttached ? "attached" : "detached");
+                        return true;
+                    }
+                    return false;
+                }
+                if (dFocal >= 3f)
+                {
+                    try
+                    {
+                        if (_follower != null)
+                        {
+                            if (_followerFollowMethod == null || _followerFollowOwner != _follower.GetType())
+                            {
+                                _followerFollowOwner = _follower.GetType();
+                                _followerFollowMethod = AccessTools.Method(_followerFollowOwner, "Follow", Type.EmptyTypes);
+                            }
+                            if (_followerFollowMethod != null)
+                                _followerFollowMethod.Invoke(_follower, null);
+                        }
+                    }
+                    catch { }
+                    t.Field("m_TargetPosition").SetValue(subject);
+                    info = string.Format("focal was {0:0.0}u from the subject (rig {1:0.0}u, camera {2:0.0}u, follower {3}); recentered on {4}",
+                        dFocal, dRig, dCam, followerAttached ? "attached" : "detached", subject.ToString("F1"));
+                    return true;
+                }
+                // Focal is on the subject: report only if the camera still sits far away (e.g. a stuck scripted shot).
+                if (Main.ActiveViewNum != 0 && dCam > 20f)
+                {
+                    info = string.Format("focal is on the subject but the camera is {0:0.0}u away (rig {1:0.0}u, follower {2}, hardBind no)",
+                        dCam, dRig, followerAttached ? "attached" : "detached");
+                    return true;
+                }
+                return false;
+            }
+            catch (Exception e) { Main.Log?.Error("Post-dialogue focal check failed: " + e); return false; }
+        }
+
+        // Captured at the start of a conversation and put back after it, so the FOV the player had going in survives
+        // the dialogue (whose fixed zoom may pin the scroll) and the active-view re-stamp (which used to overwrite the
+        // scroll with the saved view preset).
+        static bool _dialogWasOpen;
+        static float _preDialogScroll = -1f;
+
+        internal static void ResetDialogFovState() { _dialogWasOpen = false; _preDialogScroll = -1f; }
+
+        internal static float GetLiveScroll(object rig)
+        {
+            try
+            {
+                var zoom = Traverse.Create(rig).Property("CameraZoom").GetValue<object>();
+                if (zoom == null) return float.NaN;
+                return Traverse.Create(zoom).Field("m_PlayerScrollPosition").GetValue<float>();
+            }
+            catch { return float.NaN; }
+        }
+
+        internal static float ZoomNumber(object rig, string name)
+        {
+            try
+            {
+                var zoom = Traverse.Create(rig).Property("CameraZoom").GetValue<object>();
+                if (zoom == null) return float.NaN;
+                var tz = Traverse.Create(zoom);
+                var p = tz.Property(name);
+                if (p.PropertyExists()) return p.GetValue<float>();
+                var f = tz.Field(name);
+                if (f.FieldExists()) return f.GetValue<float>();
+                return float.NaN;
+            }
+            catch { return float.NaN; }
+        }
+
+        internal static void WriteLiveScroll(object rig, float scroll)
+        {
+            try
+            {
+                var t = Traverse.Create(rig);
+                var zoom = t.Property("CameraZoom").GetValue<object>();
+                if (zoom == null) return;
+                var tz = Traverse.Create(zoom);
+                float zl = ZoomNumber(rig, "ZoomLength");
+                if (!float.IsNaN(zl) && zl > 0.0001f) scroll = Mathf.Clamp(scroll, 0f, zl);
+                Main.SetFloat(tz, "m_PlayerScrollPosition", scroll);
+                Main.SetFloat(tz, "m_ScrollPosition", scroll);
+                Main.SetFloat(tz, "m_SmoothScrollPosition", scroll);
+                Camera cam = t.Property("Camera").GetValue<Camera>();
+                float fmin = ZoomNumber(rig, "FovMin"), fmax = ZoomNumber(rig, "FovMax");
+                if (cam != null && zl > 0.0001f && !float.IsNaN(fmin) && !float.IsNaN(fmax))
+                    cam.fieldOfView = Mathf.Lerp(fmax, fmin, Mathf.Clamp01(scroll / zl));
+            }
+            catch (Exception e) { Main.Log?.Error("Dialogue FOV restore failed: " + e); }
+        }
+
+        // Restore the player's FOV after a conversation: the live gameplay scroll from before the dialogue is put
+        // back (the scroll is interpreted against the same extended limits as before the dialogue, so the FOV
+        // matches exactly what the player had going in).
+        internal static void RestorePostDialogZoom()
+        {
+            try
+            {
+                if (Main.CurrentRig == null) return;
+                float target = _preDialogScroll;
+                CameraView v = Main.ActiveViewObj();
+                if (float.IsNaN(target) || target < 0f)
+                    target = v != null ? v.Zoom : float.NaN;   // fallback if no start-of-dialogue snapshot was captured
+                if (float.IsNaN(target)) return;
+                WriteLiveScroll(Main.CurrentRig, target);
+            }
+            catch (Exception e) { Main.Log?.Error("Dialogue FOV restore failed: " + e); }
         }
 
         // Live (undamped) world position of the model the camera follows: follower.m_Entity.ViewTransform.position.
@@ -2937,6 +3106,18 @@ namespace ServoSkullCameraControls
                 // can't make the focus jump. Re-applied every frame so the unit-follower recentering can't
                 // wipe it when you move with WASD.
                 bool inDialog = UIGate.HasDialog() || InDialogMode();
+                if (inDialog)
+                {
+                    if (!_dialogWasOpen)
+                    {
+                        // Conversation just started: remember the live gameplay scroll so the exact pre-dialogue
+                        // FOV can be put back afterwards (the fixed dialogue zoom may pin it, and the view re-stamp
+                        // used to overwrite it with the saved view preset).
+                        _dialogWasOpen = true;
+                        _preDialogScroll = GetLiveScroll(__instance);
+                    }
+                }
+                else _dialogWasOpen = false;
                 // Dialogue framing is an RT feature, designed around RT's near-static conversation camera.
                 // The shared inDialog predicate accidentally engaged it on WotR too - whose dialogue camera
                 // PANS between speakers - so the per-frame offset (View 1's 25.5u dolly especially) fought
@@ -3817,7 +3998,7 @@ namespace ServoSkullCameraControls
             if (!inDialog) { _active = false; _answerReclaim = 0f; }
             bool justEnded = _prevInDialog && !inDialog;
             _prevInDialog = inDialog;
-            if (justEnded && _engaged) { _engaged = false; return true; }
+            if (justEnded) { _engaged = false; return true; }   // any conversation ending re-stamps the active view (pitch/zoom/mouselook), not only scripted-shot ones
             if (!inDialog) _engaged = false;
             return false;
         }
