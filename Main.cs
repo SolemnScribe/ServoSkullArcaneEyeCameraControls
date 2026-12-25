@@ -3817,7 +3817,7 @@ namespace ServoSkullCameraControls
             if (!inDialog) { _active = false; _answerReclaim = 0f; }
             bool justEnded = _prevInDialog && !inDialog;
             _prevInDialog = inDialog;
-            if (justEnded && _engaged) { _engaged = false; return true; }
+            if (justEnded) { _engaged = false; return true; }   // any conversation ending re-stamps the active view (pitch/zoom/mouselook), not only scripted-shot ones
             if (!inDialog) _engaged = false;
             return false;
         }
